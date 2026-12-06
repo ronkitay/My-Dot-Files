@@ -48,126 +48,273 @@ function printFooter { printf "\n$(tput bold)$(tput setaf 2)====================
 
 # Git aliases
 
-function repobranches {
-    show_branches_here ""
-}
+# ---------------------------------------------------------------------------
+# Multi-repo commands: repobranches / repostatus / reposync
+#
+# Run from a directory that contains git repos (at any depth), or from a
+# repo's root to handle just that repo. Each repo gets one row. Repos are
+# handled in parallel, $REPOS_JOBS at a time (default 8); rows still print
+# in directory order. Ctrl-C stops waiting; repos already started finish
+# quietly in the background.
+#
+# A repo is a directory with a .git entry (a directory, or a file for
+# submodules and worktrees). The walk does not go inside repos, skips hidden
+# directories and does not follow symlinked non-repo directories.
+# ---------------------------------------------------------------------------
 
-function show_branches_here {
-    context="$1"
-    for dir in `ls -d *  2> /dev/null`; do
-        if [[ -d ${dir} ]]; then
-            cd $dir
-            current_git_root=$(git rev-parse --show-toplevel > /dev/null 2>&1)
-            if [[ $? != 0 ]]; then
-                show_branches_here "${context}${dir}/"
-                context="$1"
-            else
-                current_repo="$(tput setaf 7)$(basename `pwd`)"
-                current_branch=$((git branch 2> /dev/null) | grep \* | cut -c3-)
-                if [[ ${current_branch} == "master" || ${current_branch} == "main" || ${current_branch} == "dev" ]]; then
-                    current_branch="$(tput bold)$(tput setaf 2)${current_branch}$(tput sgr0)"
-                else
-                    current_branch="$(tput bold)$(tput setaf 4)${current_branch}$(tput sgr0)"
-                fi
-                printf "$(tput bold)"
-                if [[ ${context} != "" ]]; then
-                    printf "$(tput setaf 5)${context}"
-                    context_length=${#context}
-                    let padding=45-${context_length}
-                    printf "%-${padding}s $(tput sgr0) \t==> %s\n" ${current_repo} "${current_branch}"
-                else
-                    printf "%-45s $(tput sgr0) \t==> %s\n" ${current_repo} "${current_branch}"
-                fi
+function repobranches { _repos_run _repo_branches; }
+function repostatus   { _repos_run _repo_status; }
+function reposync     { _repos_run _repo_sync; }
 
-            fi
-            cd ..
+# Prints the paths (relative to $PWD) of the repos under directory prefix $1.
+function _repos_find {
+    emulate -L zsh
+    local d
+    for d in ${1}*(N/); do
+        if [[ -e $d/.git ]]; then
+            print -r -- "$d"
+        elif [[ ! -L $d ]]; then
+            _repos_find "$d/"
         fi
     done
 }
 
-function repostatus {
-    show_repostatus_here ""
-}
+# Runs callback $1 inside every repo and prints one row per repo.
+# The callback prints the row's status text. It can use the c_* colors.
+#
+# If fetches fail with "kex_exchange_identification: Connection reset by peer"
+# or "Connection closed by ... port 22", the git server is dropping SSH
+# handshakes because too many arrive at once (sshd MaxStartups). Retrying
+# and lowering $REPOS_JOBS didn't fix it; SSH connection sharing did. Add to
+# ~/.ssh/config:
+#
+#     Host <your-gitlab-host>
+#         ControlMaster auto        # first connection becomes the shared master
+#         ControlPath ~/.ssh/cm-%C  # its socket; "cm" = control master, %C = hash of host/port/user
+#         ControlPersist 60         # keep the master open 60s after the last use
+#
+# All fetches to that host then reuse one connection, so there is only one handshake.
+function _repos_run {
+    emulate -L zsh
+    setopt no_monitor no_notify no_bg_nice    # no "[1] 12345" / "done" job messages
+    local cb=$1 max=${REPOS_JOBS:-8} tmp next=1 i
+    local -a repos pids
+    local c_bold= c_off= c_red= c_green= c_yellow= c_blue= c_magenta= c_white=
+    if [[ -t 1 ]]; then
+        c_bold=$(tput bold) c_off=$(tput sgr0) c_red=$(tput setaf 1) c_green=$(tput setaf 2)
+        c_yellow=$(tput setaf 3) c_blue=$(tput setaf 4) c_magenta=$(tput setaf 5) c_white=$(tput setaf 7)
+    fi
 
-function show_repostatus_here {
-    context="$1"
-    for dir in `ls -d *  2> /dev/null`; do
-        if [[ -d ${dir} ]]; then
-            cd $dir
-            current_git_root=$(git rev-parse --show-toplevel > /dev/null 2>&1)
-            if [[ $? != 0 ]]; then
-                show_repostatus_here "${context}${dir}/"
-                context="$1"
-            else
-                current_repo="$(tput setaf 7)$(basename `pwd`)"
-                git remote update > /dev/null  2>&1
-                repo_status=$(git status -uno | grep 'Your branch')
-                current_branch=$((git branch 2> /dev/null) | grep \* | cut -c3-)
-                if [[ ${repo_status} == "" ]]; then
-                    repo_status="No diff from remote"
-                    repo_status="$(tput bold)${current_branch}: $(tput setaf 2)${repo_status}$(tput sgr0)"
-                elif [[ ${repo_status} == "Your branch is up to date with"* ]]; then
-                    repo_status="$(tput bold)${current_branch}: $(tput setaf 2)${repo_status}$(tput sgr0)"
-                else
-                    repo_status="$(tput bold)${current_branch}: $(tput setaf 4)${repo_status}$(tput sgr0)"
-                fi
-                printf "$(tput bold)"
-                if [[ ${context} != "" ]]; then
-                    printf "$(tput setaf 5)${context}"
-                    context_length=${#context}
-                    let padding=45-${context_length}
-                    printf "%-${padding}s $(tput sgr0) \t==> %s\n" ${current_repo} "${repo_status}"
-                else
-                    printf "%-45s $(tput sgr0) \t==> %s\n" ${current_repo} "${repo_status}"
-                fi
+    if [[ -e .git ]]; then
+        repos=(.)
+    else
+        repos=(${(f)"$(_repos_find)"})
+    fi
+    if (( ! $#repos )); then
+        print -u2 "No git repositories under $PWD"
+        return 1
+    fi
 
-            fi
-            cd ..
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/repos.XXXXXX") || return 1
+    trap "rm -rf -- ${(q)tmp}" EXIT
+
+    for (( i = 1; i <= $#repos; i++ )); do
+        ( cd -q -- "$repos[i]" && _repo_no_prompts && $cb ) >"$tmp/$i" 2>/dev/null &
+        pids+=($!)
+        if (( $#pids >= max )); then
+            wait $pids[1]; shift pids
+            _repos_row "$repos[next]" "$(<"$tmp/$next")"; (( next++ ))
         fi
+    done
+    while (( $#pids )); do
+        wait $pids[1]; shift pids
+        _repos_row "$repos[next]" "$(<"$tmp/$next")"; (( next++ ))
     done
 }
 
-
-function reposync {
-    syncrepos_here ""
+# Prints one row: $1 = repo path relative to $PWD, $2 = status text.
+function _repos_row {
+    local ctx= name=${1:t} width
+    [[ $1 == */* ]] && ctx=${1:h}/
+    [[ $1 == . ]] && name=${PWD:t}
+    width=$(( 64 - ${#ctx} )); (( width < 1 )) && width=1
+    printf '%s%s%s%s%-*s%s \t==> %s\n' "$c_bold" "$c_magenta" "$ctx" "$c_white" $width "$name" "$c_off" \
+        "${2:-${c_red}(no result)${c_off}}"
 }
 
-function syncrepos_here {
-    context="$1"
-    for dir in `ls -d *  2> /dev/null`; do
-        if [[ -d ${dir} ]]; then
-            cd $dir
-            current_git_root=$(git rev-parse --show-toplevel > /dev/null 2>&1)
-            if [[ $? != 0 ]]; then
-                syncrepos_here "${context}${dir}/"
-                context="$1"
-            else
-                current_repo="$(tput setaf 7)$(basename `pwd`)"
-                git pull --rebase origin `git-branch-name` > /dev/null  2>&1
-                repo_status=$(git status -uno | grep 'Your branch')
-                current_branch=$((git branch 2> /dev/null) | grep \* | cut -c3-)
-                if [[ ${repo_status} == "" ]]; then
-                    repo_status="No diff from remote"
-                    repo_status="$(tput bold)${current_branch}: $(tput setaf 2)${repo_status}$(tput sgr0)"
-                elif [[ ${repo_status} == "Your branch is up to date with"* ]]; then
-                    repo_status="$(tput bold)${current_branch}: $(tput setaf 2)${repo_status}$(tput sgr0)"
-                else
-                    repo_status="$(tput bold)${current_branch}: $(tput setaf 4)${repo_status}$(tput sgr0)"
-                fi
-                printf "$(tput bold)"
-                if [[ ${context} != "" ]]; then
-                    printf "$(tput setaf 5)${context}"
-                    context_length=${#context}
-                    let padding=45-${context_length}
-                    printf "%-${padding}s $(tput sgr0) \t==> %s\n" ${current_repo} "${repo_status}"
-                else
-                    printf "%-45s $(tput sgr0) \t==> %s\n" ${current_repo} "${repo_status}"
-                fi
-
-            fi
-            cd ..
+# Describes HEAD when it is not on a branch.
+function _repo_head_desc {
+    local gd head
+    gd=$(git rev-parse --git-dir 2>/dev/null) || return
+    for head in $gd/rebase-merge/head-name $gd/rebase-apply/head-name; do
+        if [[ -f $head ]]; then
+            print -r -- "rebase of ${$(<$head)#refs/heads/} in progress"
+            return
         fi
     done
+    print -r -- "detached at $(git rev-parse --short HEAD 2>/dev/null)"
+}
+
+# Finds what branch $branch is compared with. Sets the caller's $remote
+# ("" or "." when there is nothing to fetch), $ref (a full ref name, "" if
+# none) and $configured (1 if it is the configured upstream). Without an
+# upstream it falls back to origin/<branch>, because `git push origin HEAD`
+# (gpush) does not set one.
+function _repo_upstream {
+    local info
+    info=$(git for-each-ref --format='%(upstream:remotename) %(upstream)' "refs/heads/$branch")
+    remote=${info%% *} ref=${info#* } configured=1
+    if [[ -z $ref ]]; then
+        configured=0 remote= ref=
+        if git config remote.origin.url >/dev/null; then
+            remote=origin ref=refs/remotes/origin/$branch
+        fi
+    fi
+}
+
+# Makes git fail instead of prompting for credentials or an SSH passphrase,
+# which would hang invisibly. Runs in each repo's subshell.
+function _repo_no_prompts {
+    export GIT_TERMINAL_PROMPT=0
+    if [[ -z $GIT_SSH_COMMAND && -z $(git config core.sshCommand) ]]; then
+        export GIT_SSH_COMMAND='ssh -o BatchMode=yes'
+    fi
+}
+
+# Fetches remote $1. On failure prints the error.
+function _repo_fetch {
+    local out
+    [[ -z $1 || $1 == . ]] && return 0
+    out=$(git fetch -q "$1" 2>&1) && return 0
+    out=${${${(f)out}[1]}#fatal: }
+    print -r -- "${out[1,100]}"
+    return 1
+}
+
+# Sets the caller's $ahead and $behind for HEAD compared with $ref.
+function _repo_track {
+    local counts
+    counts=$(git rev-list --left-right --count "HEAD...$ref" 2>/dev/null) || return 1
+    ahead=${counts%%[[:space:]]*} behind=${counts##*[[:space:]]}
+}
+
+# Prints the status text for $branch compared with $ref, plus the number of
+# uncommitted changes to tracked files. $1 goes before the comparison, $2 at the end.
+function _repo_describe {
+    local ahead behind dirty msg color short=${${ref#refs/remotes/}#refs/heads/}
+    if [[ -z $ref ]]; then
+        msg="no upstream" color=$c_yellow
+    elif ! git rev-parse -q --verify "$ref^{commit}" >/dev/null; then
+        if (( configured )); then msg="upstream $short is gone"; else msg="not pushed to $remote"; fi
+        color=$c_yellow
+    elif ! _repo_track; then
+        msg="no commits yet" color=$c_yellow
+    elif (( ahead && behind )); then
+        msg="diverged from $short: ahead $ahead, behind $behind" color=$c_blue
+    elif (( behind )); then
+        msg="behind $short by $behind" color=$c_blue
+    elif (( ahead )); then
+        msg="ahead of $short by $ahead" color=$c_blue
+    else
+        msg="up to date with $short" color=$c_green
+    fi
+    dirty=$(git status --porcelain --untracked-files=no 2>/dev/null | wc -l)
+    (( dirty )) && msg+=", ${c_yellow}${dirty// /} uncommitted change(s)"
+    print -r -- "${c_bold}${branch}: ${color}${1}${msg}${2}${c_off}"
+}
+
+function _repo_branches {
+    local branch
+    if ! branch=$(git symbolic-ref --short -q HEAD); then
+        print -r -- "${c_bold}${c_yellow}($(_repo_head_desc))${c_off}"
+        return
+    fi
+    case $branch in
+        master|main|dev) print -r -- "${c_bold}${c_green}${branch}${c_off}" ;;
+        *)               print -r -- "${c_bold}${c_blue}${branch}${c_off}" ;;
+    esac
+}
+
+function _repo_status {
+    local branch remote ref configured err
+    if ! branch=$(git symbolic-ref --short -q HEAD); then
+        print -r -- "${c_bold}${c_red}$(_repo_head_desc)${c_off}"
+        return
+    fi
+    _repo_upstream
+    if ! err=$(_repo_fetch "$remote"); then
+        print -r -- "${c_bold}${branch}: ${c_red}fetch failed: ${err}${c_off}"
+        return
+    fi
+    _repo_describe
+}
+
+# Fetches, rebases the branch onto its upstream when it is behind, then
+# updates submodules. Skips repos that are not on a branch or have uncommitted
+# changes; aborts a rebase that fails, so the repo is left as it was.
+function _repo_sync {
+    local branch remote ref configured err out ahead behind pulled= subs
+    if ! branch=$(git symbolic-ref --short -q HEAD); then
+        print -r -- "${c_bold}${c_red}$(_repo_head_desc), skipped${c_off}"
+        return
+    fi
+    _repo_upstream
+    if ! err=$(_repo_fetch "$remote"); then
+        print -r -- "${c_bold}${branch}: ${c_red}fetch failed: ${err}${c_off}"
+        return
+    fi
+    if [[ -n $ref ]] && git rev-parse -q --verify "$ref^{commit}" >/dev/null && _repo_track && (( behind )); then
+        if [[ -n $(git status --porcelain --untracked-files=no --ignore-submodules=all) ]]; then
+            print -r -- "${c_bold}${branch}: ${c_yellow}behind by ${behind}, has uncommitted changes, skipped${c_off}"
+            return
+        fi
+        if ! out=$(git rebase -q --fork-point "$ref" 2>&1); then
+            git rebase --abort >/dev/null 2>&1
+            out=${${(f)out}[-1]}
+            print -r -- "${c_bold}${branch}: ${c_red}rebase onto ${ref#refs/remotes/} failed, left unchanged" \
+                "(ahead ${ahead}, behind ${behind}): ${out[1,80]}${c_off}"
+            return
+        fi
+        pulled="pulled ${behind}, "
+    fi
+    subs=$(_repo_sync_submodules)
+    _repo_describe "$pulled" "$subs"
+}
+
+# Moves submodules to the commits the superproject records, and checks out
+# submodules that were never checked out. A submodule that is already checked
+# out is moved only when that is a fast-forward, so local commits in it are
+# never left behind; those submodules are listed instead.
+function _repo_sync_submodules {
+    [[ -f .gitmodules ]] || return 0
+    local line flag sha rest sm rec
+    local -a todo kept
+    for line in ${(f)"$(git submodule status 2>/dev/null)"}; do
+        flag=${line[1]} rest=${line[2,-1]}
+        sha=${rest%% *} rest=${rest#* }
+        sm=${rest% \(*}
+        case $flag in
+            -)  todo+=("$sm") ;;
+            +)  if rec=$(git rev-parse -q --verify ":$sm") && (
+                    cd -q -- "$sm" &&
+                    { git cat-file -e "$rec^{commit}" 2>/dev/null || git fetch -q 2>/dev/null; } &&
+                    git merge-base --is-ancestor "$sha" "$rec" 2>/dev/null
+                ); then
+                    todo+=("$sm")
+                else
+                    kept+=("$sm")
+                fi ;;
+            U)  kept+=("$sm") ;;
+        esac
+    done
+    if (( $#todo )); then
+        if git submodule update --init --recursive -q -- "${todo[@]}" >/dev/null 2>&1; then
+            print -rn -- ", ${#todo} submodule(s) updated"
+        else
+            print -rn -- ", ${c_red}submodule update failed"
+        fi
+    fi
+    (( $#kept )) && print -rn -- ", ${c_yellow}not updated (local commits): ${(j:, :)kept}"
 }
 
 function git-branch-name {
