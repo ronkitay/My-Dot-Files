@@ -234,12 +234,3 @@ function cdtoday() {
 
 alias ccb='git_current_branch | pbcopy'
 
-function cdrepo() {
-    PATTERN=$(echo $* | sed 's/ /\.\*/g');
-
-    DIR_TO_SWITCH_TO=$(/opt/homebrew/bin/fd '\.git$' --prune -u -t d --exclude '.terraform' --exclude 'node_modules' -x echo {//} | sed 's|\.\/||' | egrep -i "${PATTERN}" | sort | fzf --preview 'tree -L 2 -C {}')
-    if [[ $? -eq 0 ]];
-    then
-        cd $DIR_TO_SWITCH_TO;
-    fi
-}
