@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""ANSI-safe RTL/BiDi output filter for LTR-only terminals (e.g. Rex).
+
+Terminals without native BiDi shaping render Hebrew/Arabic in reversed logical
+order, while piping directly through the `fribidi` CLI corrupts adjacent ANSI
+color escapes and is slow on large outputs. This script calls `libfribidi`
+directly via ctypes to reorder only RTL text segments while preserving ANSI
+codes, column padding, interactive prompts, and child exit codes.
+
+Usage:
+    some-cmd | bidi-filter
+    bidi-filter -- some-cmd [args...]
+"""
+import codecs
+import ctypes
+import ctypes.util
+import os
+import re
+import select
+import subprocess
+import sys
+
+ANSI_RE = re.compile(r"(\x1b\[[0-9;?]*[A-Za-z])")
+RTL_RE = re.compile(r"[\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]")
+PAD_RE = re.compile(r"^(\s*)(.*?)(\s*)$", re.S)
+FRIBIDI_PAR_LTR = 0x110
+
+
+def load_fribidi():
+    candidates = [
+        "/opt/homebrew/lib/libfribidi.dylib",
+        "/usr/local/lib/libfribidi.dylib",
+        ctypes.util.find_library("fribidi"),
+    ]
+    for path in candidates:
+        if not path:
+            continue
+        try:
+            lib = ctypes.CDLL(path)
+            lib.fribidi_log2vis.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
+            lib.fribidi_log2vis.restype = ctypes.c_int8
+            return lib
+        except OSError:
+            continue
+    return None
+
+
+LIB = load_fribidi()
+
+
+def log2vis_ltr(text: str) -> str:
+    if LIB is None:
+        return text
+    n = len(text)
+    in_buf = ctypes.create_string_buffer(text.encode("utf-32-le"), n * 4)
+    out_buf = ctypes.create_string_buffer(n * 4)
+    base_dir = ctypes.c_uint32(FRIBIDI_PAR_LTR)
+    if LIB.fribidi_log2vis(in_buf, n, ctypes.byref(base_dir), out_buf, None, None, None) == 0:
+        return text
+    return out_buf.raw.decode("utf-32-le")
+
+
+def fix_segment(seg: str) -> str:
+    lead, core, trail = PAD_RE.match(seg).groups()
+    if not core or not RTL_RE.search(core):
+        return seg
+    return lead + log2vis_ltr(core) + trail
+
+
+def process_line(line: str) -> str:
+    if LIB is None or not RTL_RE.search(line):
+        return line
+    return "".join(
+        part if (not part or ANSI_RE.fullmatch(part) or not RTL_RE.search(part)) else fix_segment(part)
+        for part in ANSI_RE.split(line)
+    )
+
+
+def stream_fd(fd: int) -> None:
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="surrogateescape")
+    out = sys.stdout.buffer
+    buf = ""
+
+    def emit(text: str) -> None:
+        out.write(process_line(text).encode("utf-8", errors="surrogateescape"))
+        out.flush()
+
+    while True:
+        timeout = 0.02 if buf else None
+        ready, _, _ = select.select([fd], [], [], timeout)
+        if not ready:
+            if buf:
+                emit(buf)
+                buf = ""
+            continue
+        chunk = os.read(fd, 8192)
+        if not chunk:
+            tail = buf + decoder.decode(b"", final=True)
+            if tail:
+                emit(tail)
+            break
+        buf += decoder.decode(chunk)
+        while "\n" in buf:
+            line, buf = buf.split("\n", 1)
+            emit(line + "\n")
+
+
+def main(argv: list[str]) -> int:
+    args = argv[1:]
+    if args and args[0] == "--":
+        cmd = args[1:]
+        if not cmd:
+            return 2
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+        assert proc.stdout is not None
+        try:
+            stream_fd(proc.stdout.fileno())
+        except BrokenPipeError:
+            proc.terminate()
+        finally:
+            proc.stdout.close()
+        return proc.wait()
+    if args:
+        sys.stderr.write("Usage: bidi-filter [-- <command> [args...]]\n")
+        return 2
+    try:
+        stream_fd(sys.stdin.fileno())
+    except BrokenPipeError:
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

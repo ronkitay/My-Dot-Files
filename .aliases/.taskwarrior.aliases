@@ -1,3 +1,30 @@
+if [[ "${TERM_PROGRAM}" == "rex" ]]; then
+    function task() {
+        if [[ ! -t 1 ]]; then
+            command task "$@"
+            return
+        fi
+
+        local arg
+        for arg in "$@"; do
+            case "${arg}" in
+                edit|shell|export|import|calc|diagnostics|show|_*|--version|--help)
+                    command task "$@"
+                    return
+                    ;;
+            esac
+        done
+
+        local task_bin
+        task_bin=$(whence -p task) || return 127
+        bidi-filter -- "${task_bin}" \
+            rc._forcecolor=on \
+            "rc.defaultwidth=${COLUMNS:-80}" \
+            rc.verbose=affected,blank,context,edit,header,footnote,label,new-id,news,project,special,sync,recur \
+            "$@"
+    }
+fi
+
 alias tcontext='task context'
 
 alias tactive='task active'
