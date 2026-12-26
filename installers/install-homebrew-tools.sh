@@ -2,66 +2,100 @@
 
 SCRIPT_DIR=$(dirname "$0")
 
-CONFIG_DIR=${HOME}/.config/ron
+CONFIG_DIR="${HOME}/.config/ron"
 
-HOMEBREW_CONFIG_FILE=${CONFIG_DIR}/homebrew
+HOMEBREW_CONFIG_FILE="${CONFIG_DIR}/homebrew"
+
+: "${BRIGHT:=$'\033[1m'}"
+: "${GREEN:=$'\033[32m'}"
+: "${RED:=$'\033[31m'}"
+: "${WHITE:=$'\033[37m'}"
+: "${NORMAL:=$'\033[0m'}"
 
 function logStep() {
-  echo "${BRIGHT}${GREEN}Step ${CURRENT_STEP}/${STEP_COUNT}: $1${NORMAL}"
-  let CURRENT_STEP=CURRENT_STEP+1
+    echo "${BRIGHT}${GREEN}Step ${CURRENT_STEP}/${STEP_COUNT}: $1${NORMAL}"
+    CURRENT_STEP=$((CURRENT_STEP + 1))
+}
+
+function findBrew() {
+    if command -v brew >/dev/null 2>&1; then
+        command -v brew
+        return 0
+    fi
+    for candidate in /opt/homebrew/bin/brew /usr/local/bin/brew /home/linuxbrew/.linuxbrew/bin/brew; do
+        if [ -x "$candidate" ]; then
+            echo "$candidate"
+            return 0
+        fi
+    done
 }
 
 function installOrUpdateHomebrew() {
     logStep "Installing/Updating Homebrew - https://brew.sh/"
-    if [ -f /usr/local/bin/brew ] || [ -f /opt/homebrew/bin/brew ] || [ -f /home/linuxbrew/.linuxbrew/bin/brew ]; 
-    then
-        brew update;
+    local brew_bin
+    brew_bin=$(findBrew)
+
+    if [ -n "$brew_bin" ]; then
+        eval "$("$brew_bin" shellenv)"
+        brew update
     else
         /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+        brew_bin=$(findBrew)
+        if [ -z "$brew_bin" ]; then
+            echo "${BRIGHT}${RED}Homebrew installation failed - brew not found${NORMAL}"
+            exit 1
+        fi
+        eval "$("$brew_bin" shellenv)"
     fi
-
-    HOMEBREW_HOME=$(dirname $(command -v brew))
 }
 
 function installOrUpdateFormulae() {
-    title=$1
-    url=$2
-    formula=$3
-    tap=$4
+    local title=$1
+    local url=$2
+    local formula=$3
+    local tap=$4
 
     logStep "Installing/Updating $title ($formula) - $url"
 
-    if [ -n "$tap" ]; 
-    then
-        [[ $(brew tap $tap > /dev/null 2>&1) -ne 0 ]] && brew tap $tap
+    if [ -n "$tap" ]; then
+        if ! brew tap | grep -Fxq "$tap"; then
+            if ! brew tap "$tap"; then
+                FAILED_FORMULAE+=("$formula")
+                return 1
+            fi
+        fi
     fi
 
-    if [ -f ${HOMEBREW_HOME}/$formula ]; 
-    then
-        brew upgrade $formula;
+    if brew list "$formula" >/dev/null 2>&1; then
+        brew upgrade "$formula" || FAILED_FORMULAE+=("$formula")
     else
-        brew install $formula;
+        brew install "$formula" || FAILED_FORMULAE+=("$formula")
     fi
 }
 
-if [ ! -f ${HOMEBREW_CONFIG_FILE} ]; 
-then
-  echo "${BRIGHT}Could not find the config file ${RED}${HOMEBREW_CONFIG_FILE}${WHITE} - aborting"
-  exit 1
+if [ ! -f "${HOMEBREW_CONFIG_FILE}" ]; then
+    echo "${BRIGHT}Could not find the config file ${RED}${HOMEBREW_CONFIG_FILE}${WHITE} - aborting${NORMAL}"
+    exit 1
 fi
 
-
 input_file="${HOMEBREW_CONFIG_FILE}"
-let STEP_COUNT="$(cat $input_file | egrep -v '^\s+$'| wc -l)"+2
-let CURRENT_STEP=1
+STEP_COUNT=$(( $(grep -Ec '[^[:space:]]' "$input_file") + 1 ))
+CURRENT_STEP=1
+FAILED_FORMULAE=()
 
 installOrUpdateHomebrew
 
-while IFS=';' read -r title url formula tap || [ -n "$title" ]; do
+while IFS=';' read -r -u 3 title url formula tap || [ -n "$title" ]; do
     [ -z "$title" ] && continue
-    
-    installOrUpdateFormulae "$title" "$url" "$formula" "$tap"
-done < "$input_file"
+    [ -z "$formula" ] && continue
+
+    installOrUpdateFormulae "$title" "$url" "$formula" "$tap" 3<&-
+done 3< "$input_file"
+
+if [ "${#FAILED_FORMULAE[@]}" -gt 0 ]; then
+    echo "${BRIGHT}${RED}Failed to install/upgrade: ${FAILED_FORMULAE[*]}${NORMAL}"
+    exit 1
+fi
 
 # logStep "Installing/Updating asdf plugins - ${SCRIPT_DIR}/install-asdf-plugins.sh"
 #${SCRIPT_DIR}/install-asdf-plugins.sh
