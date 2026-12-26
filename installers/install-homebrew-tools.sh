@@ -54,8 +54,13 @@ function installOrUpdateFormulae() {
     local url=$2
     local formula=$3
     local tap=$4
+    local target=$formula
 
     logStep "Installing/Updating $title ($formula) - $url"
+
+    if [ -z "$tap" ] && [[ "$formula" == */*/* ]]; then
+        tap="${formula%/*}"
+    fi
 
     if [ -n "$tap" ]; then
         if ! brew tap | grep -Fxq "$tap"; then
@@ -64,12 +69,21 @@ function installOrUpdateFormulae() {
                 return 1
             fi
         fi
+        if brew command trust >/dev/null 2>&1; then
+            if ! brew trust --tap "$tap"; then
+                FAILED_FORMULAE+=("$formula")
+                return 1
+            fi
+        fi
+        if [[ "$formula" != */* ]]; then
+            target="$tap/$formula"
+        fi
     fi
 
-    if brew list "$formula" >/dev/null 2>&1; then
-        brew upgrade "$formula" || FAILED_FORMULAE+=("$formula")
+    if brew list "$target" >/dev/null 2>&1; then
+        brew upgrade "$target" || FAILED_FORMULAE+=("$formula")
     else
-        brew install "$formula" || FAILED_FORMULAE+=("$formula")
+        brew install "$target" || FAILED_FORMULAE+=("$formula")
     fi
 }
 
