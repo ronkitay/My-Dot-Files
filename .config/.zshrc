@@ -34,8 +34,6 @@ fi
 
 path=(
   "${HOME}/tools"
-  "${HOME}/.codeium/windsurf/bin"
-  "${HOME}/.antigravity/antigravity/bin"
   $path
   "/Applications/Obsidian.app/Contents/MacOS"
 )
