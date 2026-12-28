@@ -4,4 +4,7 @@ alias restartwifi='sudo networksetup -setv4off Wi-Fi; sudo networksetup -setdhcp
 
 alias tar='COPYFILE_DISABLE=1 \tar'
 
-alias fetchRemoteFiles='find . -type f -exec md5 {} \;'
+unalias fetchRemoteFiles 2>/dev/null
+function fetchRemoteFiles() {
+  /usr/bin/python3 -c 'import ctypes, os, sys; ctypes.CDLL("/usr/lib/libSystem.B.dylib").setiopolicy_np(3, 0, 2); targets = sys.argv[1:] or ["."]; os.execvp("find", ["find", *targets, "-type", "f", "-exec", "md5", "{}", ";"])' "$@"
+}
