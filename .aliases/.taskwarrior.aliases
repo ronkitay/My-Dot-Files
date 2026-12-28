@@ -174,7 +174,7 @@ function tvadd() {
 
 function tvlist() {
     echo "Current"
-    task all rc.context=none -COMPLETED -DELETED project:TV +ACTIVE $*
+    task all rc.context=none -COMPLETED -DELETED project:TV +ACTIVE -WAITING $*
     echo "Future"
     task rc.context=none rc.report.all.sort=wait+ all -COMPLETED -DELETED project:TV -ACTIVE $*
 }
