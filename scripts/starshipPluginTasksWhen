@@ -1,0 +1,55 @@
+#!/bin/sh
+
+[ "${PIPENV_ACTIVE}" = "1" ] && exit 1
+[ "${TERMINAL_EMULATOR}" = "JetBrains-JediTerm" ] && exit 1
+[ "${TERM_PROGRAM}" = "vscode" ] && exit 1
+[ -d "${HOME}/.task" ] || exit 1
+COMMAND=$(command -v task) || exit 1
+
+CACHE_DIR="${HOME}/.ron"
+mkdir -p "${CACHE_DIR}"
+STATE_FILE="${CACHE_DIR}/.tasks-state"
+
+file_mtime() {
+  stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo 0
+}
+
+if [ -f "${STATE_FILE}" ]; then
+  NOW=$(date +%s)
+  STATE_MTIME=$(file_mtime "${STATE_FILE}")
+  DB_MTIME=0
+  for db in "${HOME}/.task/taskchampion.sqlite3" "${HOME}/.task/taskchampion.sqlite3-wal" "${HOME}/.task/pending.data"; do
+    if [ -f "${db}" ]; then
+      M=$(file_mtime "${db}")
+      [ "${M}" -gt "${DB_MTIME}" ] && DB_MTIME="${M}"
+    fi
+  done
+  if [ $(( NOW - STATE_MTIME )) -lt 10 ] && [ "${STATE_MTIME}" -ge "${DB_MTIME}" ]; then
+    [ -s "${STATE_FILE}" ]
+    exit $?
+  fi
+fi
+
+TMP_BASE="${CACHE_DIR}/.tasks-tmp-$$"
+"${COMMAND}" count +READY +ACTIVE 2>/dev/null > "${TMP_BASE}.a" &
+PID_A=$!
+"${COMMAND}" count +READY -ACTIVE 2>/dev/null > "${TMP_BASE}.p" &
+PID_P=$!
+"${COMMAND}" rc.context=none project:Read-List +ACTIVE +READY count 2>/dev/null > "${TMP_BASE}.r" &
+PID_R=$!
+
+wait "${PID_A}" "${PID_P}" "${PID_R}"
+
+ACTIVE_TASKS=$(cat "${TMP_BASE}.a" 2>/dev/null)
+READY_TASKS=$(cat "${TMP_BASE}.p" 2>/dev/null)
+READLIST_TASKS=$(cat "${TMP_BASE}.r" 2>/dev/null)
+rm -f "${TMP_BASE}.a" "${TMP_BASE}.p" "${TMP_BASE}.r"
+
+ACTIVE_TASKS=${ACTIVE_TASKS:-0}
+READY_TASKS=${READY_TASKS:-0}
+READLIST_TASKS=${READLIST_TASKS:-0}
+
+printf 'A: %s P: %s R: %s\n' "${ACTIVE_TASKS}" "${READY_TASKS}" "${READLIST_TASKS}" > "${TMP_BASE}.out"
+mv -f "${TMP_BASE}.out" "${STATE_FILE}"
+
+[ -s "${STATE_FILE}" ]

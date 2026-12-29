@@ -32,7 +32,9 @@ if [[ $TERM_PROGRAM == "iTerm.app" ]]; then
   test -e "${HOME}/.iterm2_shell_integration.zsh" && source "${HOME}/.iterm2_shell_integration.zsh"
 fi
 
+typeset -U PATH path
 path=(
+  "${HOME}/.local/bin"
   "${HOME}/tools"
   $path
   "/Applications/Obsidian.app/Contents/MacOS"
@@ -132,8 +134,6 @@ if [[ -d ${PERSONAL_CODE_ROOT:-} ]]; then
   done
 fi
 
-export PATH=$PATH:/Applications/Araxis\ Merge.app/Contents/Utilities
-
 ${DOT_FILES_HOME}/scripts/uptimeChecker
 
 if [[ -f ${HOME}/.zshrc.local ]]; then
@@ -144,24 +144,6 @@ command -v ranger >/dev/null 2>&1 && alias rr='ranger'
 command -v task >/dev/null 2>&1 && alias t='task'
 
 source <(griffin shell-integration)
-
-if [[ "${PIPENV_ACTIVE}" != "1" && "${TERMINAL_EMULATOR}" != "JetBrains-JediTerm" && "${TERM_PROGRAM}" != "vscode" && -d "${HOME}/.task" ]];
-then
-  STATE_FILE="${HOME}/.task/.state"
-  
-  task count +READY +ACTIVE > "${STATE_FILE}" 2> /dev/null
-  task count +READY -ACTIVE >> "${STATE_FILE}" 2> /dev/null
-
-  ACTIVE_TASKS=$(head -n 1 "${STATE_FILE}")
-  READY_TASKS=$(tail -n 1 "${STATE_FILE}")
-  READLIST_TASKS=$(task rc.context=none project:Read-List +ACTIVE +READY count 2>/dev/null || echo 0)
-  
-  if [[ "$READLIST_TASKS" -gt 0 ]]; then
-    echo "\n${BRIGHT}You are working on ${GREEN}${ACTIVE_TASKS}${WHITE} tasks, ${GREEN}${READLIST_TASKS}${WHITE} read list items and have another ${GREEN}${READY_TASKS}${WHITE} pending tasks to work on${NORMAL}\n"
-  else
-    echo "\n${BRIGHT}You are working on ${GREEN}${ACTIVE_TASKS}${WHITE} tasks and have another ${GREEN}${READY_TASKS}${WHITE} pending tasks to work on${NORMAL}\n"
-  fi
-fi
 
 if command -v starship >/dev/null 2>&1; then
   eval "$(starship init zsh)"
@@ -174,7 +156,3 @@ fi
 if [[ -f "$HOME/.cargo/env" ]]; then
   . "$HOME/.cargo/env"
 fi
-
-
-# Added by cua-driver-rs installer — see https://github.com/trycua/cua
-export PATH="${HOME}/.local/bin:$PATH"
